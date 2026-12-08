@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shooting Galaxy ASCII</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: "Segoe UI", sans-serif; color: #ccc; }
+  canvas { background: #000; image-rendering: auto; max-width: 100vw; max-height: calc(100vh - 40px); aspect-ratio: 450 / 540; outline: none; }
+  p { margin: 8px 0 0; font-size: 13px; }
+  a { color: #f0c828; }
+</style>
+</head>
+<body>
+<canvas id="c" width="450" height="540" tabindex="0"></canvas>
+<p>C# WinForms 문자 그래픽 게임의 웹 버전 · <a href="https://github.com/caseeeeeeee/ShootingGalaxyASCII">GitHub</a></p>
+<script>
+"use strict";
+const W = 450, H = 540, MAX_LIFE = 3, FIRST_BOSS_SCORE = 5000, BOSS_TIME_FRAMES = 60 * 90;
+const canvas = document.getElementById("c"), g = canvas.getContext("2d");
+const BG = "#000", HELP = "#f0c828";
+const rnd = n => Math.floor(Math.random() * n);
+const rr = (a, b) => a + Math.floor(Math.random() * (b - a));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+let stars = [], bullets = [], enemies = [], particles = [];
+let state = "title", phase = "normal", boss = null;
+let px, py, score = 0, life = 0, shotCooldown, spawnTimer, invincible, frame = 0;
+let stage = 1, nextBossScore, framesSinceBoss, phaseTimer, bannerTimer = 0, banner = "";
+const keys = new Set();
+
+function newStar(y) {
+  const c = rr(170, 256) / 255;
+  return { x: rnd(W), y, speed: 1 + Math.random() * 5, len: rnd(3) === 0 ? rr(6, 16) : 2,
+    color: [`rgba(255,220,120,${c})`, `rgba(140,190,255,${c})`, `rgba(255,160,200,${c})`, `rgba(230,230,230,${c})`, `rgba(230,230,230,${c})`, `rgba(230,230,230,${c})`][rnd(6)] };
+}
+for (let i = 0; i < 60; i++) stars.push(newStar(rnd(H)));
+
+function startGame() {
+  bullets = []; enemies = []; particles = []; boss = null;
+  px = W / 2; py = H - 90;
+  score = 0; life = MAX_LIFE; shotCooldown = 0; spawnTimer = 0; invincible = 60;
+  stage = 1; nextBossScore = FIRST_BOSS_SCORE; framesSinceBoss = 0; phase = "normal";
+  showBanner("STAGE 1"); state = "playing";
+}
+function showBanner(t) { banner = t; bannerTimer = 120; }
+
+// ---------- Input ----------
+const GAME_KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Enter"];
+addEventListener("keydown", e => {
+  if (GAME_KEYS.includes(e.key)) e.preventDefault();
+  keys.add(e.key);
+  const k = e.key.toLowerCase();
+  if (k === "r") state = "title";
+  if (k === "q" && state === "playing") state = "title"; // browsers can't close the tab; go to title
+  if (e.key === "Enter" && state !== "playing") startGame();
+});
+addEventListener("keyup", e => keys.delete(e.key));
+addEventListener("blur", () => keys.clear());
+canvas.addEventListener("click", () => { canvas.focus(); if (state !== "playing") startGame(); });
+
+// ---------- Update ----------
+function update() {
+  frame++;
+  const mult = phase === "boss" && state === "playing" ? 1.6 : 1;
+  for (const s of stars) { s.y += s.speed * mult; if (s.y > H) Object.assign(s, newStar(-10)); }
+  updateParticles();
+  if (bannerTimer > 0) bannerTimer--;
+  if (state !== "playing") return;
+
+  updatePlayer();
+  updatePhase();
+  for (const b of bullets) { b.x += b.vx; b.y += b.vy; }
+  bullets = bullets.filter(b => b.y > -20 && b.y < H + 20 && b.x > -20 && b.x < W + 20);
+  for (const e of enemies) updateEnemy(e);
+  enemies = enemies.filter(e => e.y < H + 40 && e.y > -80 && e.x > -60 && e.x < W + 60);
+  if (boss) updateBoss(boss);
+  handlePlayerShots();
+  handlePlayerDamage();
+}
+
+function updatePlayer() {
+  const sp = 5;
+  if (keys.has("ArrowLeft")) px -= sp;
+  if (keys.has("ArrowRight")) px += sp;
+  if (keys.has("ArrowUp")) py -= sp;
+  if (keys.has("ArrowDown")) py += sp;
+  px = clamp(px, 22, W - 22); py = clamp(py, 70, H - 50);
+  if (shotCooldown > 0) shotCooldown--;
+  if (keys.has(" ") && shotCooldown === 0) {
+    bullets.push({ x: px - 11, y: py - 20, vx: 0, vy: -10, enemy: false });
+    bullets.push({ x: px + 11, y: py - 20, vx: 0, vy: -10, enemy: false });
+    shotCooldown = 9;
+  }
+}
+
+function updatePhase() {
+  if (phase === "normal") {
+    framesSinceBoss++;
+    if (score >= nextBossScore || framesSinceBoss >= BOSS_TIME_FRAMES) { phase = "warning"; phaseTimer = 150; return; }
+    spawnEnemies();
+  } else if (phase === "warning") {
+    if (--phaseTimer <= 0) {
+      const hp = 120 + (stage - 1) * 60;
+      boss = { x: W / 2, y: -70, vx: 1.5, angle: 0, hp, maxHp: hp, timer: 0, flash: 0 };
+      phase = "boss";
+    }
+  }
+}
+const bossPattern = b => b.hp > b.maxHp * 2 / 3 ? 0 : b.hp > b.maxHp / 3 ? 1 : 2;
+
+function spawnEnemies() {
+  const interval = Math.max(20, 65 - Math.floor(score / 300) - (stage - 1) * 5);
+  if (++spawnTimer < interval) return;
+  spawnTimer = 0;
+  const pool = ["sway", "sway"];
+  if (score >= 800 || stage > 1) pool.push("spread");
+  if (score >= 1500 || stage > 1) pool.push("curve", "curve");
+  if (score >= 2500 || stage > 1) pool.push("turret");
+  const type = pool[rnd(pool.length)];
+  const bonus = (stage - 1) * 0.3;
+  const e = { type, phase: Math.random() * Math.PI * 2, fireCooldown: rr(50, 120), timer: 0, vx: 0, vy: 0 };
+  if (type === "sway") { e.x = e.baseX = rr(40, W - 40); e.y = -30; e.vy = 1.3 + Math.random() * 1.3 + bonus; e.hp = 1; }
+  else if (type === "spread") { e.x = rr(40, W - 40); e.y = -30; e.vy = 1 + bonus; e.hp = 2; }
+  else if (type === "curve") { const l = rnd(2) === 0; e.x = l ? -25 : W + 25; e.y = rr(70, 200); e.vx = (l ? 1 : -1) * (3 + bonus); e.vy = -0.6; e.hp = 1; }
+  else { e.x = rr(60, W - 60); e.y = -30; e.vy = 1.6; e.stopY = rr(110, 220); e.hp = 4; }
+  enemies.push(e);
+}
+
+function updateEnemy(e) {
+  e.timer++;
+  switch (e.type) {
+    case "sway":
+      e.y += e.vy;
+      e.x = e.baseX + Math.sin(e.timer * 0.04 + e.phase) * 35;
+      if (--e.fireCooldown <= 0 && e.y > 0 && e.y < py - 60) { e.fireCooldown = rr(100, 200); fireAimed(e.x, e.y + 15, 4); }
+      break;
+    case "spread":
+      e.y += e.vy;
+      if (--e.fireCooldown <= 0 && e.y > 0 && e.y < H - 150) { e.fireCooldown = 110; fireFan(e.x, e.y + 15, Math.PI / 2, 3, 0.3, 3.5, "orange"); }
+      break;
+    case "curve":
+      e.x += e.vx; e.y += e.vy; e.vy += 0.035;
+      if (e.timer === 40) fireAimed(e.x, e.y, 5);
+      break;
+    case "turret":
+      if (e.y < e.stopY && e.timer < 400) e.y += e.vy;
+      else if (e.timer < 400) { if (--e.fireCooldown <= 0) { e.fireCooldown = 70; fireRing(e.x, e.y, 12, e.timer * 0.1, 2.6, "mediumpurple"); } }
+      else e.y += 3;
+      break;
+  }
+}
+
+function updateBoss(b) {
+  b.timer++;
+  if (b.flash > 0) b.flash--;
+  if (b.y < 110) { b.y += 1.2; return; }
+  const p = bossPattern(b);
+  const speed = [1.5, 2, 2.8][p];
+  b.x += Math.sign(b.vx) * speed;
+  if (b.x < 70 || b.x > W - 70) b.vx = -b.vx;
+  b.x = clamp(b.x, 70, W - 70);
+  const d = 1 + (stage - 1) * 0.15;
+  if (p === 0) {
+    if (b.timer % 45 === 0) fireFan(b.x, b.y + 30, Math.PI / 2, 7, 0.22, 3.2 * d, "orange");
+    if (b.timer % 90 === 20) fireAimed(b.x - 40, b.y + 20, 4.5 * d);
+    if (b.timer % 90 === 25) fireAimed(b.x + 40, b.y + 20, 4.5 * d);
+  } else if (p === 1) {
+    if (b.timer % 5 === 0) { b.angle += 0.35; fireRing(b.x, b.y + 10, 3, b.angle, 2.8 * d, "mediumpurple"); }
+    if (b.timer % 70 === 0) fireFan(b.x, b.y + 30, Math.PI / 2, 5, 0.3, 3.5, "orange");
+  } else {
+    if (b.timer % 50 === 0) fireRing(b.x, b.y, 18, b.timer * 0.05, 3 * d, "crimson");
+    if ([20, 26, 32].includes(b.timer % 50)) fireAimed(b.x, b.y + 30, 6 * d);
+  }
+}
+
+function fireAimed(x, y, s) {
+  const a = Math.atan2(py - y, px - x);
+  bullets.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, enemy: true, color: "orangered" });
+}
+function fireFan(x, y, center, count, gap, s, color) {
+  for (let i = 0; i < count; i++) {
+    const a = center + (i - (count - 1) / 2) * gap;
+    bullets.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, enemy: true, color });
+  }
+}
+function fireRing(x, y, count, off, s, color) {
+  for (let i = 0; i < count; i++) {
+    const a = off + i * Math.PI * 2 / count;
+    bullets.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, enemy: true, color });
+  }
+}
+const SCORE_OF = { sway: 100, curve: 150, spread: 200, turret: 300 };
+
+function handlePlayerShots() {
+  for (const b of bullets.filter(b => !b.enemy)) {
+    if (boss && boss.y > 0 && Math.abs(boss.x - b.x) < 55 && Math.abs(boss.y - b.y) < 32) {
+      remove(bullets, b);
+      boss.hp--; boss.flash = 3;
+      explode(b.x, b.y, "white", 3);
+      if (boss.hp <= 0) defeatBoss();
+      continue;
+    }
+    const hit = enemies.find(e => Math.abs(e.x - b.x) < 22 && Math.abs(e.y - b.y) < 18);
+    if (!hit) continue;
+    remove(bullets, b);
+    if (--hit.hp <= 0) { remove(enemies, hit); score += SCORE_OF[hit.type]; explode(hit.x, hit.y, "orangered", 22); }
+    else explode(b.x, b.y, "white", 4);
+  }
+}
+function remove(arr, item) { const i = arr.indexOf(item); if (i >= 0) arr.splice(i, 1); }
+
+function defeatBoss() {
+  const b = boss;
+  for (let i = 0; i < 6; i++) explode(b.x + rr(-45, 46), b.y + rr(-25, 26), i % 2 === 0 ? "orange" : "white", 30);
+  score += 5000 * stage;
+  boss = null;
+  bullets = bullets.filter(x => !x.enemy);
+  // Defeating the boss clears the game.
+  enemies = [];
+  phase = "normal";
+  state = "clear";
+}
+
+function handlePlayerDamage() {
+  if (invincible > 0) { invincible--; return; }
+  const eb = bullets.find(b => b.enemy && Math.abs(b.x - px) < 10 && Math.abs(b.y - py) < 14);
+  const ee = enemies.find(e => Math.abs(e.x - px) < 30 && Math.abs(e.y - py) < 28);
+  const bossHit = boss && Math.abs(boss.x - px) < 60 && Math.abs(boss.y - py) < 40;
+  if (!eb && !ee && !bossHit) return;
+  if (eb) remove(bullets, eb);
+  if (ee) { remove(enemies, ee); explode(ee.x, ee.y, "orangered", 22); }
+  life--; invincible = 90;
+  explode(px, py, "deepskyblue", 18);
+  if (life <= 0) { explode(px, py, "white", 40); state = "gameover"; }
+}
+
+function explode(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, s = 1 + Math.random() * 4;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, color });
+  }
+}
+function updateParticles() {
+  for (const p of particles) { p.x += p.vx; p.y += p.vy; p.vx *= 0.95; p.vy *= 0.95; p.life -= 0.025; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+// ---------- Drawing (ASCII art) ----------
+const MONO = '"Consolas", "Menlo", "DejaVu Sans Mono", monospace';
+const FONT_PX = 13, LINE_H = 16;
+let CHAR_W = 0;
+const PLAYER_ART = ["  A  ", " /^\\ ", "/|o|\\", "^/ \\^"];
+const SWAY_A = ["/\\(oo)/\\", "  \\vv/  "], SWAY_B = ["\\/(oo)\\/", "  \\vv/  "];
+const SPREAD_ART = ["\\=V=/", " \\|/ "];
+const CURVE_ART = [">(o)<"];
+const TURRET_A = [" .-. ", "(-@-)", " '-' "], TURRET_B = [" .-. ", "(\\@/)", " '-' "];
+const BOSS_ART = ["  __/\\____/\\__  ", " /=|  (@@)  |=\\ ", "<==|=<####>=|==>", " \\_/\\  vv  /\\_/ ", "     \\/  \\/     "];
+const MOON_ART = ["   _.--._  ", "  /  .-'   ", " |  (      ", " |   '.    ", "  \\    '-._", "   '-.___.'"];
+const TITLE_ART = ["+=================================+", "|                                 |", "|    S  H  O  O  T  I  N  G       |", "|          G  A  L  A  X  Y       |", "|                                 |", "+=================================+"];
+const SPARKS = ["*", "+", "x", ".", "'", "`"];
+const C_PLAYER = "rgb(120,220,255)", C_SWAY = "rgb(255,110,120)", C_SPREAD = "rgb(255,170,60)", C_CURVE = "rgb(80,230,170)", C_TURRET = "rgb(200,140,255)";
+
+function mono(px = FONT_PX) { g.font = `bold ${px}px ${MONO}`; g.textBaseline = "top"; }
+function sprite(art, cx, cy, color) {
+  mono(); g.fillStyle = color;
+  const top = cy - art.length * LINE_H / 2;
+  art.forEach((line, i) => g.fillText(line, cx - line.length * CHAR_W / 2, top + i * LINE_H));
+}
+function ch(c, cx, cy, color) { mono(); g.fillStyle = color; g.fillText(c, cx - CHAR_W / 2, cy - LINE_H / 2); }
+function monoCentered(t, color, y) { mono(); g.fillStyle = color; g.fillText(t, (W - t.length * CHAR_W) / 2, y); }
+function text(t, size, color, x, y) { mono(size); g.fillStyle = color; g.fillText(t, x, y); }
+function centered(t, size, color, y) { mono(size); text(t, size, color, (W - g.measureText(t).width) / 2, y); }
+
+function draw() {
+  if (!CHAR_W) { mono(); CHAR_W = g.measureText("M".repeat(20)).width / 20; }
+  g.fillStyle = "#000"; g.fillRect(0, 0, W, H);
+  // Moon drifts down slowly and wraps around forever.
+  sprite(MOON_ART, 340, (frame * 0.25) % (H + 140) - 120, "rgba(240,230,180,0.6)");
+  for (const s of stars) ch(s.speed > 4.5 ? "|" : s.speed > 3 ? ":" : s.speed > 1.8 ? "+" : ".", s.x, s.y, s.color);
+
+  if (state === "title") {
+    TITLE_ART.forEach((l, i) => monoCentered(l, i === 2 ? "white" : i === 3 ? HELP : "rgb(90,160,255)", 130 + i * LINE_H));
+    sprite(PLAYER_ART, W / 2, 300, C_PLAYER); drawFlame(W / 2, 300 + LINE_H * 2);
+    sprite(SWAY_A, 110, 250 + Math.sin(frame * 0.05) * 6, C_SWAY);
+    sprite(SPREAD_ART, 340, 240 + Math.sin(frame * 0.05 + 1) * 6, C_SPREAD);
+    if (Math.floor(frame / 30) % 2 === 0) monoCentered("> PRESS ENTER TO START <", "white", 390);
+    drawHelp();
+    return;
+  }
+
+  for (const e of enemies) drawEnemy(e);
+  if (boss) drawBoss(boss);
+  for (const b of bullets) b.enemy ? ch("o", b.x, b.y, b.color) : ch("|", b.x, b.y, "rgb(90,200,255)");
+  if (state === "playing" && (invincible === 0 || Math.floor(frame / 4) % 2 === 0)) sprite(PLAYER_ART, px, py, C_PLAYER);
+  if (state === "playing") drawFlame(px, py + LINE_H * 2);
+  for (const p of particles) {
+    g.globalAlpha = p.life;
+    ch(SPARKS[Math.floor((1 - p.life) * SPARKS.length) % SPARKS.length], p.x, p.y, p.color);
+  }
+  g.globalAlpha = 1;
+
+  drawHud();
+  if (state === "playing" && phase === "warning" && Math.floor(frame / 15) % 2 === 0) {
+    const bang = "!".repeat(38);
+    monoCentered(bang, "red", H / 2 - 40);
+    centered("W A R N I N G", 34, "red", H / 2 - 20);
+    monoCentered(bang, "red", H / 2 + 26);
+  }
+  if (state === "playing" && bannerTimer > 0 && phase !== "warning") centered(banner, 16, HELP, H / 2 - 10);
+  if (state === "gameover") {
+    monoCentered("+-------------------------------+", "gray", H / 2 - 60);
+    centered("G A M E   O V E R", 34, "orangered", H / 2 - 40);
+    centered(`FINAL SCORE ${score}  (STAGE ${stage})`, 16, HELP, H / 2 + 5);
+    centered("PRESS ENTER TO RETRY", 16, "white", H / 2 + 30);
+    monoCentered("+-------------------------------+", "gray", H / 2 + 55);
+  }
+  if (state === "clear") {
+    const blink = Math.floor(frame / 15) % 2 === 0;
+    const border = blink ? "*  .  *  .  *  .  *  .  *  .  *  .  *" : ".  *  .  *  .  *  .  *  .  *  .  *  .";
+    monoCentered(border, HELP, H / 2 - 70);
+    centered("G A M E  C L E A R !", 30, blink ? "gold" : "white", H / 2 - 45);
+    centered(`FINAL SCORE ${score}`, 16, C_PLAYER, H / 2 + 5);
+    centered("PRESS ENTER TO PLAY AGAIN", 16, "white", H / 2 + 30);
+    monoCentered(border, HELP, H / 2 + 60);
+  }
+}
+
+function drawFlame(x, y) { ch(["'", '"', "*"][Math.floor(frame / 3) % 3], x, y + 4, "rgb(255,200,80)"); }
+
+function drawHud() {
+  const c = "rgb(230,230,230)";
+  text("SCORE", 20, c, 8, 16);
+  text(String(score).padStart(6, "0"), 20, c, 120, 16);
+  text("LIFE", 20, c, 262, 16);
+  text("<3".repeat(Math.max(0, life)), 20, "rgb(255,60,80)", 320, 16);
+  text(`STAGE ${stage}`, 12, c, 10, 48);
+  if (boss) {
+    const cells = 30, filled = Math.ceil(cells * boss.hp / boss.maxHp), x = 110, y = 48;
+    text("BOSS", 12, "orangered", x - 42, y);
+    mono(); g.fillStyle = ["limegreen", "orange", "red"][bossPattern(boss)];
+    g.fillText("[" + "#".repeat(filled), x, y);
+    g.fillStyle = "rgb(70,70,70)";
+    g.fillText("-".repeat(cells - filled) + "]", x + (filled + 1) * CHAR_W, y);
+  }
+  drawHelp();
+}
+function drawHelp() { centered("MOVE:←→↑↓  ATTACK:SPACE  MAIN:R  EXIT:Q", 11, HELP, H - 22); }
+
+function drawEnemy(e) {
+  if (e.type === "sway") sprite((Math.floor(frame / 8) + Math.floor(e.phase * 10)) % 2 === 0 ? SWAY_A : SWAY_B, e.x, e.y, C_SWAY);
+  else if (e.type === "spread") sprite(SPREAD_ART, e.x, e.y, C_SPREAD);
+  else if (e.type === "curve") sprite(CURVE_ART, e.x, e.y, C_CURVE);
+  else sprite(Math.floor(frame / 10) % 2 === 0 ? TURRET_A : TURRET_B, e.x, e.y, C_TURRET);
+}
+function drawBoss(b) {
+  const p = bossPattern(b);
+  sprite(BOSS_ART, b.x, b.y, b.flash > 0 ? "white" : ["rgb(220,120,200)", "rgb(255,150,60)", "rgb(255,50,60)"][p]);
+  if (p === 2 && Math.floor(frame / 6) % 2 === 0) sprite(["(XX)"], b.x, b.y - LINE_H, "yellow");
+}
+
+// Fixed 60 updates per second, independent of monitor refresh rate.
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += Math.min(now - last, 250); last = now;
+  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  draw();
+  requestAnimationFrame(loop);
+}
+canvas.focus();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
